@@ -16,6 +16,47 @@ static HBITMAP bitmap32(HDC dc, int size, DWORD*& pixels) {
     return image;
 }
 
+// 采样点到矩形的距离平方，用半径阈值生成圆角和描边。
+static float cornerDistance(float x, float y, float l, float t, float r, float b) {
+    float dx = x < l ? l-x : x > r ? x-r : 0;
+    float dy = y < t ? t-y : y > b ? y-b : 0;
+    return dx*dx + dy*dy;
+}
+
+struct Sample {
+    COLORREF color;
+    int alpha;
+};
+
+// 以 16 × 16 为逻辑坐标。耳机与电池分别合成，保留头梁内的透明区域。
+static Sample badge(float x, float y, int level) {
+    constexpr Sample outline{RGB(24,34,57), 205};
+    constexpr Sample pearl{RGB(250,252,255), 248};
+    float dx = x - 7.45f, dy = y - 4.8f;
+    float band = dx*dx + dy*dy;
+    float side = dx < 0 ? -dx : dx;
+    float pad = cornerDistance(side,y,3.42f,3.89f,3.7f,5.44f);
+    float shell = cornerDistance(side,y,4.13f,4.62f,4.20f,4.79f);
+    if (pad < 1.34f || shell < 3.14f) {
+        if (pad > .61f && (shell > 1.92f || side < 4.67f)) return outline;
+        return y < 4.65f ? pearl : Sample{RGB(221,228,242),235};
+    }
+    if (y < 4.7f && band < 23.03f && band > 6.8f)
+        return band > 19.4f || band < 9.5f ? outline : pearl;
+
+    float body = cornerDistance(x,y,2.8f,8.1f,11.85f,13.2f);
+    if (body > 2.8f*2.8f) {
+        float tip = cornerDistance(x,y,14.85f,10.05f,14.85f,11.25f);
+        if (x < 14.85f || tip > 1.15f*1.15f) return {0,0};
+        return {RGB(232,235,244),145};
+    }
+    // 按电量从左向右填充，未填充部分透出任务栏的颜色。
+    bool charged = x < 14.65f*level/100;
+    if (body > 2.56f*2.56f) return {RGB(255,255,255),charged ? 250 : 185};
+    if (charged) return {RGB(255,255,255),247};
+    return {RGB(223,227,238),int(161 - (y-5.3f)*3)};
+}
+
 static HICON makeIcon(int level, int size) {
     constexpr int n = 144;
     HDC dc = CreateCompatibleDC(nullptr);
@@ -53,11 +94,10 @@ static HICON makeIcon(int level, int size) {
             if (y < top) top = y;
             if (y >= bottom) bottom = y+1;
         }
-        float w = level == 100 ? 14.6f : level >= 10 ? 13.5f : 7.4f;
-        float h = level == 100 ? 9.1f : level < 0 ? 1.8f : 10.5f;
-        // 用 16 × 16 逻辑坐标绘制圆角、上沿高光和磨砂色阶，低电量时切换为琥珀色。
-        COLORREF tint = level < 0 ? RGB(171,187,208) :
-                        level <= 20 ? RGB(255,128,65) : RGB(77,224,195);
+        float w = level == 100 ? 12.9f : level >= 10 ? 11.3f : 5.9f;
+        float h = level < 0 ? 1.65f : 7.65f;
+        // 半透明深灰数字保留背景色，小尺寸下加深字形以保证对比度。
+        int inkAlpha = size <= 24 ? 180 : 134;
         constexpr int samples = 6;
         constexpr int count = samples*samples;
         for (int py = 0; py < size; ++py) for (int px = 0; px < size; ++px) {
@@ -65,25 +105,26 @@ static HICON makeIcon(int level, int size) {
             for (int j = 0; j < samples; ++j) for (int i = 0; i < samples; ++i) {
                 float x = ((px*samples+i+.5f)*16)/(size*samples);
                 float y = ((py*samples+j+.5f)*16)/(size*samples);
-                float dx = x < 4.3f ? 4.3f-x : x > 11.7f ? x-11.7f : 0;
-                float dy = y < 4.3f ? 4.3f-y : y > 11.7f ? y-11.7f : 0;
-                float radius2 = dx*dx+dy*dy;
-                if (radius2 > 18.49f) continue;
-                float blend = (y*.8f+x*.2f)/16;
-                if (radius2 > 14.1f) blend *= .48f;
-                float u = (x-8)/w+.5f, v = (y-8)/h+.5f;
+                Sample fill = badge(x,y,level);
+                if (!fill.alpha) continue;
+                float u = (x-7.4f)/w+.5f, v = (y-10.9f)/h+.5f;
                 int ink = 0;
                 if (u >= 0 && u < 1 && v >= 0 && v < 1 && right > left && bottom > top)
                     ink = glyph[(top+int(v*(bottom-top)))*n + left+int(u*(right-left))] & 255;
+                // 数字从玻璃中镂出，按预乘 Alpha 对子像素求和。
+                int background = fill.alpha*(255-ink);
+                int foreground = inkAlpha*ink;
                 auto channel = [=](int base, int text) {
-                    return (int(255-(255-base)*blend)*(255-ink) + text*ink)/255;
+                    return (base*background + text*foreground)/(255*255);
                 };
-                a += 255;
-                r += channel(GetRValue(tint), 7);
-                g += channel(GetGValue(tint), 26);
-                b += channel(GetBValue(tint), 37);
+                a += (background + foreground)/255;
+                r += channel(GetRValue(fill.color), 24);
+                g += channel(GetGValue(fill.color), 26);
+                b += channel(GetBValue(fill.color), 35);
             }
-            out[py*size+px] = (DWORD(a/count)<<24) | ((r/count)<<16) | ((g/count)<<8) | (b/count);
+            // CreateIconIndirect 的 32 位颜色位图需要独立的颜色与透明度。
+            out[py*size+px] = a == 0 ? 0 : (DWORD(a/count)<<24) |
+                ((r*255/a)<<16) | ((g*255/a)<<8) | (b*255/a);
         }
         ICONINFO info{TRUE,0,0,mask,color};
         icon = CreateIconIndirect(&info);
