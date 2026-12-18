@@ -13,6 +13,7 @@
 #include <ws2bth.h>
 #include <bluetoothapis.h>
 #include <strsafe.h>
+#include <initializer_list>
 #include "icon.h"
 
 namespace {
@@ -20,91 +21,20 @@ constexpr wchar_t model[] = L"EDIFIER W820NB 双金标版";
 constexpr GUID service = {0xedf00000,0xedfe,0xdfed,{0xfe,0xdf,0xed,0xfe,0xdf,0xed,0xfe,0xdf}};
 constexpr int offline = -1, failed = -2, initial = -3;
 constexpr UINT trayMessage = WM_APP + 1, resultMessage = WM_APP + 2;
-constexpr UINT timerId = 1;
+constexpr UINT timerId = 1, powerCheck = 2;
 constexpr DWORD interval = 60000;
 
-BTH_ADDR connectedHeadset() {
-    BLUETOOTH_DEVICE_SEARCH_PARAMS search{};
-    search.dwSize = sizeof(search);
-    search.fReturnConnected = TRUE;
-    BLUETOOTH_DEVICE_INFO info{};
-    info.dwSize = sizeof(info);
-    auto it = BluetoothFindFirstDevice(&search, &info);
-    if (!it) return 0;
-    BTH_ADDR address = 0;
-    do {
-        if (info.fConnected && info.fAuthenticated && wcscmp(info.szName, model) == 0) {
-            address = info.Address.ullLong;
-            break;
-        }
-    } while (BluetoothFindNextDevice(it, &info));
-    BluetoothFindDeviceClose(it);
-    return address;
-}
-
-// 只接受完整且校验正确的 D0 回包。协议参考 wh201906/mEDIFIER 的 W820NB_Double_Gold.txt。
-int parseLevel(const BYTE* data, int size) {
-    for (int i = 0; i + 6 <= size; ++i) {
-        const BYTE* p = data + i;
-        if (p[0] != 0xbb || p[1] != 2 || p[2] != 0xd0 || p[3] > 100) continue;
-        int sum = 0x2019 + p[0] + p[1] + p[2] + p[3];
-        if (sum == (p[4] << 8 | p[5])) return p[3];
-    }
-    return failed;
-}
-
-bool waitSocket(SOCKET s, bool writing, DWORD ms) {
-    fd_set ready{}, error{};
-    FD_SET(s, &ready);
-    FD_SET(s, &error);
-    timeval timeout{long(ms / 1000), long(ms % 1000) * 1000};
-    int count = select(0, writing ? nullptr : &ready, writing ? &ready : nullptr, &error, &timeout);
-    return count > 0 && !FD_ISSET(s, &error) && FD_ISSET(s, &ready);
-}
-
-int query(SOCKET s, BTH_ADDR address) {
-    SOCKADDR_BTH remote{};
-    remote.addressFamily = AF_BTH;
-    remote.btAddr = address;
-    remote.serviceClassId = service;
-    u_long nonblocking = 1;
-    if (ioctlsocket(s, FIONBIO, &nonblocking)) return failed;
-    if (connect(s, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) == SOCKET_ERROR) {
-        if (WSAGetLastError() != WSAEWOULDBLOCK || !waitSocket(s, true, 5000)) return failed;
-    }
-    constexpr BYTE request[]{0xaa, 0x01, 0xd0, 0x21, 0x94};
-    if (send(s, reinterpret_cast<const char*>(request), sizeof(request), 0) != sizeof(request))
-        return failed;
-
-    BYTE data[512];
-    int used = 0;
-    ULONGLONG start = GetTickCount64();
-    while (used < int(sizeof(data))) {
-        DWORD elapsed = DWORD(GetTickCount64() - start);
-        if (elapsed >= 4000 || !waitSocket(s, false, 4000 - elapsed)) break;
-        int n = recv(s, reinterpret_cast<char*>(data + used), int(sizeof(data)) - used, 0);
-        if (n <= 0) break;
-        used += n;
-        int level = parseLevel(data, used);
-        if (level >= 0) return level;
-    }
-    return failed;
-}
-
-int readLevel() {
-    BTH_ADDR address = connectedHeadset();
-    if (!address) return offline;
-    SOCKET s = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM);
-    if (s == INVALID_SOCKET) return failed;
-    int level = query(s, address);
-    closesocket(s);
-    return level;
-}
+#include "headset.h"
+#include "controls.h"
 
 NOTIFYICONDATAW tray{};
-bool busy = false;
 int level = initial;
 UINT taskbarCreated;
+bool warning = false, version4 = false;
+State current;
+HMENU activeMenu = nullptr;
+bool pickingName = false;
+ULONGLONG settingsTime = 0;
 
 void publishIcon(bool add) {
     HICON icon = makeIcon(level, GetSystemMetrics(SM_CXSMICON));
@@ -115,7 +45,7 @@ void publishIcon(bool add) {
     if (!add && Shell_NotifyIconW(NIM_MODIFY, &tray)) return;
     if (Shell_NotifyIconW(NIM_ADD, &tray)) {
         tray.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &tray);
+        version4 = Shell_NotifyIconW(NIM_SETVERSION, &tray);
     }
 }
 
@@ -127,43 +57,150 @@ void updateLevel(int value) {
     else StringCchCopyW(label, ARRAYSIZE(label), value == offline ? L"耳机未连接" : L"暂时无法读取");
     StringCchPrintfW(tray.szTip, ARRAYSIZE(tray.szTip), L"%s\n%s  ·  %02u:%02u:%02u 更新",
                      model, label, now.wHour, now.wMinute, now.wSecond);
+    if (warning) StringCchCatW(tray.szTip,ARRAYSIZE(tray.szTip),L"\n上次操作未确认，请右键核对状态");
     if (level == value) {
-        tray.uFlags = NIF_TIP | NIF_SHOWTIP;
+        tray.uFlags = NIF_TIP | NIF_SHOWTIP | NIF_MESSAGE;
         if (Shell_NotifyIconW(NIM_MODIFY, &tray)) return;
     }
     level = value;
     publishIcon(false);
 }
 
+// 所有蓝牙读写在同一个串行通道中完成。菜单不等待蓝牙，也不等待其他进程。
+enum class Work { idle, battery, settings, write };
+struct Job {
+    Work kind = Work::idle;
+    State state;
+    int choice = 0;
+    wchar_t name[maxName+1]{};
+    int result = 0;
+};
+Job job, pendingWrite;
+Work pendingRead = Work::idle;
+
+bool writing() {
+    return job.kind == Work::write || pendingWrite.kind == Work::write;
+}
+
+void updateMenu() {
+    if (activeMenu)
+        buildMenu(current,warning,activeMenu,writing(),job.kind != Work::idle);
+}
+
 DWORD WINAPI worker(void* window) {
-    int result = readLevel();
-    PostMessageW(static_cast<HWND>(window), resultMessage, 0, result);
+    if (job.kind == Work::write) {
+        job.result = applySetting(job.state,job.choice,job.name);
+    } else {
+        job.state = readSettings(job.kind == Work::settings,job.state);
+    }
+    PostMessageW(static_cast<HWND>(window),resultMessage,0,0);
     return 0;
 }
 
-void refresh(HWND window) {
-    if (busy) return;
-    busy = true;
-    HANDLE thread = CreateThread(nullptr, 0, worker, window, 0, nullptr);
+void startJob(HWND window, const Job& task) {
+    job = task;
+    HANDLE thread = CreateThread(nullptr,0,worker,window,0,nullptr);
     if (thread) CloseHandle(thread);
     else {
-        busy = false;
-        updateLevel(failed);
+        warning = true;
+        job.kind = Work::idle;
+        updateLevel(level);
+        updateMenu();
     }
 }
 
+void refresh(HWND window, bool details = false) {
+    Work request = details ? Work::settings : Work::battery;
+    if (job.kind != Work::idle) {
+        if (job.kind == Work::write || (details && job.kind == Work::battery))
+            if (pendingRead != Work::settings) pendingRead = request;
+        return;
+    }
+    startJob(window,{request,current});
+}
+
+void completeJob(HWND window) {
+    if (job.kind == Work::idle) return;
+    bool wasWrite = job.kind == Work::write;
+    if (!wasWrite) {
+        if (job.kind == Work::settings || current.address != job.state.address || current.battery < 0)
+            settingsTime = GetTickCount64();
+        current = job.state;
+        updateLevel(current.address ? (current.battery >= 0 ? current.battery : failed) : offline);
+    } else {
+        warning = job.result == unconfirmed;
+        if (job.result == powerSent) {
+            SetTimer(window,powerCheck,2500,nullptr);
+        } else if (job.result == noDevice) {
+            current = {};
+            updateLevel(offline);
+        } else if (warning) {
+            pendingRead = Work::settings;
+        } else {
+            current = job.state;
+            settingsTime = GetTickCount64();
+        }
+    }
+    job.kind = Work::idle;
+    if (pendingWrite.kind != Work::idle) {
+        // 用户在刷新期间选中设置。按点击时的目标提交，不跨设备执行。
+        if (current.address && current.address == pendingWrite.state.address && current.battery >= 0) {
+            int gameAtClick = pendingWrite.state.game;
+            pendingWrite.state = current;
+            if (pendingWrite.choice == gameToggle) pendingWrite.state.game = gameAtClick;
+            startJob(window,pendingWrite);
+        }
+        pendingWrite = {};
+    }
+    if (job.kind == Work::idle && pendingRead != Work::idle) {
+        bool details = pendingRead == Work::settings;
+        pendingRead = Work::idle;
+        refresh(window,details);
+    }
+    updateMenu();
+}
+
+void choose(HWND window, int choice) {
+    if (!choice) return;
+    if (choice == exitProgram) { DestroyWindow(window); return; }
+    if (choice == refreshNow) { refresh(window,true); return; }
+    if (writing() || current.battery < 0) return;
+    Job task{Work::write,current,choice};
+    if (choice == changeName) {
+        StringCchCopyW(task.name,ARRAYSIZE(task.name),current.name);
+        pickingName = true;
+        INT_PTR result = DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(100),window,
+                                         nameProc,reinterpret_cast<LPARAM>(task.name));
+        pickingName = false;
+        if (result != IDOK || !wcscmp(task.name,task.state.name)) return;
+    }
+    if (job.kind == Work::idle) startJob(window,task);
+    else pendingWrite = task;
+}
+
 void menu(HWND window, POINT pt) {
-    HMENU popup = CreatePopupMenu();
-    if (!popup) return;
-    AppendMenuW(popup, busy ? MF_GRAYED : MF_STRING, 1, busy ? L"正在刷新…" : L"刷新电量");
-    AppendMenuW(popup, MF_STRING, 2, L"退出");
+    if (pickingName) {
+        SetForegroundWindow(GetLastActivePopup(window));
+        return;
+    }
+    if (activeMenu) {
+        EndMenu();
+        return;
+    }
+    if (pt.x == -1 && pt.y == -1) GetCursorPos(&pt);
+    if (!writing() && (current.battery < 0 || GetTickCount64()-settingsTime >= 1500))
+        refresh(window,true);
+    activeMenu = buildMenu(current,warning,nullptr,writing(),job.kind != Work::idle);
+    if (!activeMenu) return;
     SetForegroundWindow(window);
-    int choice = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                                pt.x, pt.y, 0, window, nullptr);
-    DestroyMenu(popup);
-    PostMessageW(window, WM_NULL, 0, 0);
-    if (choice == 1) refresh(window);
-    if (choice == 2) DestroyWindow(window);
+    int choice = TrackPopupMenu(activeMenu,TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
+                                TPM_BOTTOMALIGN,pt.x,pt.y,0,window,nullptr);
+    PostMessageW(window,WM_NULL,0,0);
+    DestroyMenu(activeMenu);
+    activeMenu = nullptr;
+    Shell_NotifyIconW(NIM_SETFOCUS,&tray);
+    warning = false;
+    choose(window,choice);
 }
 
 LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -181,31 +218,44 @@ LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == timerId) refresh(window);
+        if (wp == powerCheck) {
+            KillTimer(window,powerCheck);
+            refresh(window);
+        }
         return 0;
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
+    case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+    case WM_SETTINGCHANGE:
         publishIcon(false);
         return 0;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMRESUMEAUTOMATIC) refresh(window);
+        if (wp == PBT_APMRESUMEAUTOMATIC) refresh(window,true);
         return TRUE;
     case resultMessage:
-        busy = false;
-        updateLevel(int(lp));
+        completeJob(window);
         return 0;
     case trayMessage:
+        if (!version4 && LOWORD(lp) == WM_RBUTTONUP) {
+            POINT pt;
+            GetCursorPos(&pt);
+            menu(window,pt);
+            return 0;
+        }
         switch (LOWORD(lp)) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
             refresh(window);
             break;
         case WM_CONTEXTMENU:
-            menu(window, {GET_X_LPARAM(wp), GET_Y_LPARAM(wp)});
+            menu(window,{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)});
             break;
         }
         return 0;
     case WM_DESTROY:
         KillTimer(window, timerId);
+        KillTimer(window, powerCheck);
         Shell_NotifyIconW(NIM_DELETE, &tray);
         if (tray.hIcon) DestroyIcon(tray.hIcon);
         PostQuitMessage(0);
@@ -226,8 +276,9 @@ int run(HINSTANCE instance) {
     wc.hInstance = instance;
     wc.lpfnWndProc = windowProc;
     wc.lpszClassName = L"Edifier.W820NB.Battery";
-    if (!RegisterClassW(&wc) || !CreateWindowW(wc.lpszClassName, L"W820NB", WS_POPUP,
-        0, 0, 0, 0, nullptr, nullptr, instance, nullptr)) {
+    HWND window = RegisterClassW(&wc) ? CreateWindowW(wc.lpszClassName, L"W820NB", WS_POPUP,
+        0, 0, 0, 0, nullptr, nullptr, instance, nullptr) : nullptr;
+    if (!window) {
         CloseHandle(guard);
         return 1;
     }

@@ -1,7 +1,9 @@
-1 ICON "assets/frosted-battery.ico"
+#include <windows.h>
+1 ICON "assets/blue-logo.ico"
+200 RCDATA "assets/tray-mask.bin"
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,2,4,0
+PRODUCTVERSION 1,2,4,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -10,9 +12,9 @@ BEGIN
     BLOCK "080404b0"
     BEGIN
       VALUE "FileDescription", "W820NB 耳机电量"
-      VALUE "FileVersion", "1.1.0"
+      VALUE "FileVersion", "1.2.4"
       VALUE "ProductName", "W820NB Battery"
-      VALUE "ProductVersion", "1.1.0"
+      VALUE "ProductVersion", "1.2.4"
       VALUE "OriginalFilename", "W820NB.exe"
     END
   END
@@ -20,4 +22,16 @@ BEGIN
   BEGIN
     VALUE "Translation", 0x0804, 1200
   END
+END
+
+100 DIALOGEX 0, 0, 250, 92
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "修改蓝牙名称"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    EDITTEXT 101, 10, 10, 230, 17, ES_AUTOHSCROLL
+    LTEXT "", 102, 10, 33, 230, 20
+    PUSHBUTTON "默认名称", 103, 10, 62, 54, 19
+    DEFPUSHBUTTON "保存", IDOK, 132, 62, 50, 19
+    PUSHBUTTON "取消", IDCANCEL, 190, 62, 50, 19
 END
