@@ -2,8 +2,8 @@
 1 ICON "assets/blue-logo.ico"
 200 RCDATA "assets/tray-mask.bin"
 1 VERSIONINFO
-FILEVERSION 1,2,4,0
-PRODUCTVERSION 1,2,4,0
+FILEVERSION 1,2,5,0
+PRODUCTVERSION 1,2,5,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,9 +12,9 @@ BEGIN
     BLOCK "080404b0"
     BEGIN
       VALUE "FileDescription", "W820NB 耳机电量"
-      VALUE "FileVersion", "1.2.4"
+      VALUE "FileVersion", "1.2.5"
       VALUE "ProductName", "W820NB Battery"
-      VALUE "ProductVersion", "1.2.4"
+      VALUE "ProductVersion", "1.2.5"
       VALUE "OriginalFilename", "W820NB.exe"
     END
   END

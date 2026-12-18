@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// 只在用户主动改名后记住设备地址，避免改名后无法识别这副耳机。
 constexpr wchar_t settingsKey[] = L"Software\\W820NB-Battery";
 
 BTH_ADDR connectedHeadset() {
+    // 改名后仍可通过原来的地址识别设备。
     BTH_ADDR saved = 0;
     DWORD bytes = sizeof(saved);
     RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"RenamedHeadset", RRF_RT_REG_QWORD,
@@ -143,10 +143,14 @@ int readLevel() {
     return percent < 0 ? failed : percent;
 }
 
-struct State {
+// 只持久保存长期偏好。电量、定时关机、设备名称等不参与恢复。
+struct Preferences {
+    int mode = -1, ambient = -1, game = -1, eq = -1, voice = -1, buttons = -1;
+};
+
+struct State : Preferences {
     BTH_ADDR address = 0;
-    int battery = -1, mode = -1, ambient = -1, game = -1, eq = -1;
-    int minutes = -1, voice = -1, buttons = -1;
+    int battery = -1, minutes = -1;
     wchar_t firmware[20]{}, name[maxName+1]{};
 };
 
@@ -186,21 +190,27 @@ bool decode(State& state, BYTE op, const Reply& r) {
     return false;
 }
 
-State readSettings(bool details = true, const State& last = {}) {
+State readSettings(Link& link, bool details, const State& last) {
     State state;
     state.address = connectedHeadset();
-    Link link;
     if (!link.open(state.address,1200)) return state;
     if (!decode(state, 0xd0, link.read(0xd0,650))) return state;
-    // 初次连接、设备变化和菜单请求时读完整状态。定时刷新仍只读电量。
-    if (!details && last.address == state.address && last.battery >= 0) {
-        State copy = last;
-        copy.battery = state.battery;
-        return copy;
-    }
-    constexpr BYTE queries[]{0xcc,0x08,0xd5,0xd3,0x05,0xf0,0xc6,0xc9};
+    // 在原有的每分钟电量连接中读取偏好，记住实体按键或手机上的改动。
+    bool first = last.address != state.address || last.battery < 0;
+    constexpr BYTE preferences[]{0xcc,0x08,0xd5,0x05,0xf0};
     ULONGLONG start = GetTickCount64();
-    for (BYTE op : queries) {
+    for (BYTE op : preferences) {
+        if (!decode(state,op,link.read(op,250)) && first && GetTickCount64()-start < 1000)
+            decode(state,op,link.read(op,350));
+    }
+    if (!first && !details) {
+        state.minutes = last.minutes;
+        CopyMemory(state.firmware,last.firmware,sizeof(state.firmware));
+        CopyMemory(state.name,last.name,sizeof(state.name));
+        return state;
+    }
+    constexpr BYTE extra[]{0xd3,0xc6,0xc9};
+    for (BYTE op : extra) {
         if (GetTickCount64()-start > 1500) break;
         decode(state, op, link.read(op,250));
     }
@@ -210,6 +220,7 @@ State readSettings(bool details = true, const State& last = {}) {
 // 各控制项只允许本型号公开记录中的参数。操作完成后重新查询相应状态。
 enum Command {
     refreshNow = 1, exitProgram, unconfirmed, powerSent, noDevice, readError,
+    toggleRestore, restoreFailed, saveFailed,
     changeName = 20, powerOff, gameToggle,
     modeBase = 100, ambientBase = 110, eqBase = 120, voiceBase = 130,
     buttonsBase = 150, timerBase = 200
@@ -275,13 +286,9 @@ bool matches(const Request& req, const Reply& reply) {
     }
 }
 
-int applySetting(State& state, int choice, const wchar_t* name = nullptr) {
+int sendSetting(Link& link, State& state, int choice, const wchar_t* name = nullptr) {
     Request req;
     if (!makeRequest(choice, state, name, req)) return unconfirmed;
-    // 菜单停留期间如果耳机被替换，不得将命令发给另一副设备。
-    if (!state.address || connectedHeadset() != state.address) return noDevice;
-    Link link;
-    if (!link.open(state.address,3000)) return unconfirmed;
     if (choice == changeName) {
         if (RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"RenamedHeadset", REG_QWORD,
                             &state.address, sizeof(state.address)) != ERROR_SUCCESS) return unconfirmed;
@@ -304,4 +311,12 @@ int applySetting(State& state, int choice, const wchar_t* name = nullptr) {
         return refreshNow;
     }
     return unconfirmed;
+}
+
+int applySetting(State& state, int choice, const wchar_t* name = nullptr) {
+    // 菜单停留期间如果耳机被替换，不得将命令发给另一副设备。
+    if (!state.address || connectedHeadset() != state.address) return noDevice;
+    Link link;
+    if (!link.open(state.address,3000)) return unconfirmed;
+    return sendSetting(link,state,choice,name);
 }

@@ -42,7 +42,13 @@ struct MenuRows {
     }
 };
 
-HMENU buildMenu(const State& s, bool warn, HMENU existing = nullptr,
+const wchar_t* warningText(int issue) {
+    if (issue == saveFailed) return L"无法保存配置，请检查本机设置";
+    if (issue == restoreFailed) return L"部分配置未恢复，请核对设置";
+    return L"上次操作未确认，请核对状态";
+}
+
+HMENU buildMenu(const State& s, int warn, HMENU existing = nullptr,
                 bool writing = false, bool reading = false) {
     MenuRows root{existing ? existing : CreatePopupMenu()};
     if (!root.handle) return nullptr;
@@ -54,7 +60,7 @@ HMENU buildMenu(const State& s, bool warn, HMENU existing = nullptr,
     else StringCchCopyW(caption,ARRAYSIZE(caption),reading ? L"W820NB   ·   正在连接…" :
                         s.address ? L"W820NB   ·   暂时无法读取" : L"W820NB   ·   耳机未连接");
     root.item(0,writing ? L"W820NB   ·   正在应用设置…" :
-              warn ? L"上次操作未确认，请核对状态" : caption,false,false);
+              warn ? warningText(warn) : caption,false,false);
     root.separator();
     for (int i : {2,1,3}) root.item(modeBase+i,modes[i],s.mode==i,ready && s.mode>=0);
     if (s.ambient >= 0) {
@@ -97,6 +103,7 @@ HMENU buildMenu(const State& s, bool warn, HMENU existing = nullptr,
     buttons.item(buttonsBase+3,L"标准、降噪", s.buttons==3);
     more.separator();
     more.item(changeName,L"修改蓝牙名称…",false,s.name[0]!=0);
+    root.item(toggleRestore,L"自动恢复上次配置",autoRestore);
     root.item(refreshNow,online ? L"刷新电量" : L"重新读取电量");
     auto power = root.group(L"关闭耳机",ready);
     power.item(powerOff,L"确认关闭耳机");

@@ -82,12 +82,111 @@ int inspectMenu(HMENU h,const State& s) {
     for(int i=0;i<GetMenuItemCount(h);++i) {
         if(auto sub=GetSubMenu(h,i)){count+=inspectMenu(sub,s);continue;}
         int id=int(GetMenuItemID(h,i));
-        if(id<=0 || id==refreshNow || id==exitProgram)continue;
+        if(id<=0 || id==refreshNow || id==exitProgram || id==toggleRestore)continue;
         Request req;
         assert(makeRequest(id,s,L"test",req));
         ++count;
     }
     return count;
+}
+
+void validateProfiles(State s) {
+    // 用独立的临时键跨对象读写，测试不接触用户真实配置。
+    wchar_t key[96];
+    StringCchPrintfW(key,ARRAYSIZE(key),L"Software\\W820NB-Test-%lu-%llu",
+                     GetCurrentProcessId(),GetTickCount64());
+    assert(restoreEnabled(key));
+    HKEY temp{};
+    DWORD created = 0;
+    assert(RegCreateKeyExW(HKEY_CURRENT_USER,key,0,nullptr,REG_OPTION_VOLATILE,
+                           KEY_READ|KEY_WRITE,nullptr,&temp,&created)==ERROR_SUCCESS);
+    assert(created==REG_CREATED_NEW_KEY);
+    RegCloseKey(temp);
+    auto noWrite = [](int) { assert(false); return false; };
+    s.address = 0x01123456789aULL;
+    s.minutes = 30;
+    Profile first;
+    assert(first.synchronize(s,noWrite,key)==0);
+    assert(!wcscmp(first.value,L"Profile1-01123456789A"));
+    s.mode=3; s.ambient=8; s.game=1; s.voice=7; s.eq=3; s.buttons=5;
+    assert(first.remember(s,ambientBase+8,key));
+    assert(first.synchronize(s,noWrite,key)==0);
+
+    // 重启时只回写不同的项，合并模式与环境声音量，禁止计时、关机或改名。
+    Profile restarted;
+    State live=s;
+    live.minutes=0; live.mode=2; live.ambient=6; live.game=0; live.voice=10;
+    live.eq=0; live.buttons=6;
+    int changes=0;
+    auto apply = [&](int choice) {
+        Request req;
+        assert(makeRequest(choice,live,nullptr,req));
+        assert(choice==ambientBase+8 || choice==gameToggle || choice==voiceBase+7 ||
+               choice==eqBase+3 || choice==buttonsBase+5);
+        Reply r;
+        r.count=req.length;
+        CopyMemory(r.data,req.bytes,req.length);
+        ++changes;
+        return matches(req,r) && decode(live,req.read,r);
+    };
+    assert(restarted.synchronize(live,apply,key)==0);
+    assert(changes==5 && live.mode==3 && live.ambient==8 && live.game==1);
+    assert(live.eq==3 && live.voice==7 && live.buttons==5 && live.minutes==0);
+    assert(restarted.synchronize(live,noWrite,key)==0);
+    // 暂时读失败、正常刷新以及实体按键改模式都不应触发重放。
+    State partial=live;
+    partial.battery=-1;
+    assert(restarted.synchronize(partial,noWrite,key)==0);
+    live.mode=2;
+    assert(restarted.synchronize(live,noWrite,key)==0);
+    assert(restarted.saved.mode==2);
+    assert(restarted.synchronize(State{},noWrite,key)==0);
+    live.ambient=3; live.mode=1; live.game=0;
+    assert(restarted.synchronize(live,[&](int choice) {
+        if (choice==modeBase+2) { live.mode=2; return true; }
+        return apply(choice);
+    },key)==0);
+    assert(live.mode==2 && live.ambient==3 && live.game==1 && changes==6);
+    assert(restarted.menuChoice(live,modeBase+3)==ambientBase+8);
+
+    // 失败或不完整的回读不能把原有配置改成设备默认值。
+    Profile failure;
+    live.voice=-1; live.game=0;
+    int attempts=0;
+    assert(failure.synchronize(live,[&](int choice) {
+        ++attempts;
+        assert(choice==gameToggle);
+        return false;
+    },key)==restoreFailed && attempts==1);
+    assert(failure.synchronize(live,noWrite,key)==0);
+    Profile check;
+    assert(check.load(live.address,key) && check.saved.game==1 && check.saved.voice==7);
+    live.voice=7;
+    live.address=0x02123456789aULL;
+    assert(!check.remember(live,gameToggle,key));
+    assert(check.synchronize(live,noWrite,key)==0 && check.saved.game==0);
+    assert(check.load(s.address,key) && check.saved.game==1);
+
+    assert(setRestoreEnabled(false,key));
+    autoRestore=restoreEnabled(key);
+    assert(!autoRestore);
+    Profile disabled;
+    s.mode=1; s.game=0;
+    assert(disabled.synchronize(s,noWrite,key)==0);
+    assert(disabled.saved.mode==1 && disabled.saved.game==0);
+    assert(disabled.menuChoice(live,modeBase+3)==modeBase+3);
+    assert(setRestoreEnabled(true,key));
+    autoRestore=restoreEnabled(key);
+    assert(autoRestore);
+    Preferences bad=disabled.saved;
+    bad.eq=timerBase;
+    assert(!restorePreferences(s,bad,noWrite));
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER,key,disabled.value,REG_BINARY,&bad,sizeof(bad))==ERROR_SUCCESS);
+    Profile corrupt;
+    assert(corrupt.synchronize(s,noWrite,key)==0);
+    assert(check.load(s.address,key) && check.saved.eq==s.eq);
+    assert(RegDeleteKeyW(HKEY_CURRENT_USER,key)==ERROR_SUCCESS);
+    puts("PASS: per-device profiles, restart, reconnect, changes, failed reads, toggle and invalid settings");
 }
 
 void validateTrayArt() {
@@ -118,16 +217,21 @@ int main() {
     StringCchCopyW(state.name,ARRAYSIZE(state.name),model);
     validatePackets(state);
     validateReplies();
+    validateProfiles(state);
     validateTrayArt();
     auto root=buildMenu(state,false);
     assert(inspectMenu(root,state)==45);
+    assert(GetMenuState(root,toggleRestore,MF_BYCOMMAND)&MF_CHECKED);
     assert(GetMenuState(root,modeBase+2,MF_BYCOMMAND)&MF_CHECKED);
     assert(!(GetMenuState(root,gameToggle,MF_BYCOMMAND)&MF_CHECKED));
     // 蓝牙响应可能晚于右键，更新勾选时保留打开的菜单及子菜单。
     int rows=GetMenuItemCount(root);
     auto effectsMenu=GetSubMenu(root,8);
     assert(effectsMenu);
+    autoRestore=false;
     assert(buildMenu(State{},false,root,false,true)==root);
+    assert(!(GetMenuState(root,toggleRestore,MF_BYCOMMAND)&(MF_CHECKED|MF_DISABLED)));
+    autoRestore=true;
     assert(GetMenuItemCount(root)==rows);
     assert(GetMenuState(root,gameToggle,MF_BYCOMMAND)&MF_DISABLED);
     assert(!(GetMenuState(root,refreshNow,MF_BYCOMMAND)&MF_DISABLED));

@@ -29,7 +29,7 @@ try {
     if ($Toolchain) { $env:Path = "$Toolchain;$env:Path" }
     $options = "-std=c++17 -Wall -Wextra -Os -s -ffunction-sections -fdata-sections " +
         "-fno-exceptions -fno-rtti -static -Wl,--gc-sections,--no-insert-timestamp"
-    $libs = "-lbthprops -lws2_32 -lshell32 -lgdi32 -luser32 -ladvapi32"
+    $libs = "-lbthprops -lws2_32 -lshell32 -lgdi32 -luser32 -ladvapi32 -luuid"
     if ($RebuildArt -or !(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets\tray-mask.bin'))) {
         & (Join-Path $PSScriptRoot 'tray-art.ps1')
     }
