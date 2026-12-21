@@ -124,3 +124,70 @@ struct Profile {
         return choice;
     }
 };
+
+// AirPods 仅保存已确认的控制项，不记电量、佩戴状态和播放操作。
+struct AirProfile {
+    struct Data {
+        pods::Settings wanted;
+        DWORD enabled=1;
+    } data;
+    pods::Settings seen;
+    wchar_t name[48]{};
+    unsigned queued=0;
+    bool dirty=false;
+
+    void load(BTH_ADDR addr, const wchar_t* key=settingsKey) {
+        *this={};
+        if (!addr) return;
+        StringCchPrintfW(name,ARRAYSIZE(name),L"AirPods1-%012llX",addr);
+        Data stored;
+        DWORD size=sizeof(stored);
+        if (RegGetValueW(HKEY_CURRENT_USER,key,name,RRF_RT_REG_BINARY,nullptr,&stored,&size)!=ERROR_SUCCESS ||
+            size!=sizeof(stored) || stored.enabled>1) return;
+        for (const auto& s:pods::settings) {
+            int value=stored.wanted.*s.member;
+            if (!s.valid(value) && value!=data.wanted.*s.member) return;
+        }
+        data=stored;
+    }
+    bool flush(const wchar_t* key=settingsKey) {
+        if (!dirty) return true;
+        if (!name[0] || RegSetKeyValueW(HKEY_CURRENT_USER,key,name,REG_BINARY,
+                                        &data,sizeof(data))!=ERROR_SUCCESS) return false;
+        dirty=false;
+        return true;
+    }
+    void observe(const pods::Setting& s,int value,bool confirmed) {
+        if (!name[0] || !s.valid(value)) return;
+        int& last=seen.*s.member;
+        int& target=data.wanted.*s.member;
+        unsigned bit=1u<<s.field;
+        if (!confirmed && data.enabled && !s.valid(last) && s.valid(target) && target!=value) {
+            queued|=bit;
+        } else if (confirmed || !data.enabled || last!=value) {
+            queued&=~bit;
+            if (target!=value) { target=value; dirty=true; }
+        }
+        last=value;
+    }
+    void toggle() {
+        data.enabled=!data.enabled;
+        queued=0;
+        dirty=true;
+        // 关闭恢复时保留当前连接实际读到的设置。
+        if (!data.enabled) for (const auto& s:pods::settings)
+            if (s.valid(seen.*s.member)) data.wanted.*s.member=seen.*s.member;
+    }
+    int next(const pods::Settings& live) {
+        if (!data.enabled) return 0;
+        for (const auto& s:pods::settings) {
+            unsigned bit=1u<<s.field;
+            if (!(queued&bit)) continue;
+            queued&=~bit;
+            int value=data.wanted.*s.member;
+            if (s.valid(value) && s.valid(live.*s.member) && value!=live.*s.member)
+                return s.base+value;
+        }
+        return 0;
+    }
+};

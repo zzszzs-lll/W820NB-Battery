@@ -90,6 +90,43 @@ int inspectMenu(HMENU h,const State& s) {
     return count;
 }
 
+void validateAirProfile(const wchar_t* key) {
+    const auto* mode=pods::settingFor(pods::noiseBase+2);
+    const auto* tone=pods::settingFor(pods::toneBase+80);
+    assert(mode && tone);
+    AirProfile profile;
+    profile.load(101,key);
+    profile.observe(*mode,2,false);
+    profile.observe(*tone,80,false);
+    assert(!profile.queued && profile.flush(key));
+    profile.load(102,key);
+    assert(!profile.data.wanted.mode && profile.data.wanted.tone==-1);
+    profile.load(101,key);
+    pods::Settings actual;
+    actual.mode=3;
+    actual.tone=70;
+    profile.observe(*mode,3,false);
+    profile.observe(*mode,3,false);
+    profile.observe(*tone,70,false);
+    assert(profile.next(actual)==pods::noiseBase+2);
+    assert(profile.next(actual)==pods::toneBase+80);
+    assert(profile.next(actual)==0);
+    profile.observe(*mode,2,true);
+    profile.observe(*mode,4,false);
+    profile.observe(*tone,-1,false);
+    assert(profile.flush(key));
+    profile.load(101,key);
+    assert(profile.data.wanted.mode==4 && profile.data.wanted.tone==80);
+    profile.observe(*mode,3,false);
+    assert(profile.queued);
+    profile.toggle();
+    assert(profile.next(actual)==0 && profile.flush(key));
+    profile.load(101,key);
+    profile.observe(*mode,2,false);
+    assert(!profile.data.enabled && !profile.queued && profile.data.wanted.mode==2);
+    puts("PASS: AirPods per-device preferences, physical changes, disabled restore and missing reports");
+}
+
 void validateProfiles(State s) {
     // 用独立的临时键跨对象读写，测试不接触用户真实配置。
     wchar_t key[96];
@@ -102,6 +139,7 @@ void validateProfiles(State s) {
                            KEY_READ|KEY_WRITE,nullptr,&temp,&created)==ERROR_SUCCESS);
     assert(created==REG_CREATED_NEW_KEY);
     RegCloseKey(temp);
+    validateAirProfile(key);
     auto noWrite = [](int) { assert(false); return false; };
     s.address = 0x01123456789aULL;
     s.minutes = 30;
@@ -210,6 +248,222 @@ void validateTrayArt() {
     puts("PASS: 0-100 and offline are distinct at 16/20/24/32/48/64 px");
 }
 
+void validateAirPods() {
+    BYTE payload[27]{7,25,1,0x24,0x20,0x2b,0xa9,0x8f};
+    DWORD bits=0;
+    assert(pods::packet(payload,sizeof(payload),0x2024,bits));
+    auto r=pods::decode(bits);
+    assert(r.left.level==90 && r.right.level==100 && r.level()==90 && r.worn()==3 && r.box==-1);
+    assert(!pods::packet(payload,7,0x2024,bits));
+    assert(!pods::packet(payload,27,0x2014,bits));
+    payload[2]=0;
+    assert(!pods::packet(payload,27,0x2024,bits));
+    payload[2]=1;
+    payload[6]=0xb9;
+    assert(!pods::packet(payload,27,0x2024,bits));
+    // 右侧发报，左右耳电量、充电、佩戴标志同步交换。
+    r=pods::decode(0x56980b);
+    assert(r.left.level==90 && r.right.level==80 && r.left.worn && !r.right.worn);
+    assert(r.right.charging && !r.left.charging && r.box==60 && r.boxCharging);
+    assert(pods::decode(0x8ff02b).level()==0);
+    assert(pods::decode(0x8faF2b).level()==100);
+    assert(pods::decode(0x8fff2b).level()==-1);
+    assert(pods::decode(0x8f992f).worn()==0);
+
+    airMenu::Display view;
+    auto& t=view.tracker;
+    bool pause=false;
+    constexpr DWORD both=0x8fa92b, left=0x8fa923, empty=0x8fa921;
+    assert(!t.accept(1,both,1000,pause) && !t.last && !pause);
+    assert(t.accept(1,both,1400,pause) && !pause);
+    t.accept(1,both,1900,pause); assert(!pause && t.confirmed==3);
+    t.accept(2,empty,2400,pause); assert(!pause && t.reading.worn()==3);
+    t.accept(1,left,2700,pause); assert(!pause);
+    t.accept(1,both,3200,pause); assert(!pause);
+    t.accept(1,0x8ff923,3600,pause); assert(!pause);
+    t.accept(1,0x8ff923,4000,pause); assert(!pause);
+    t.accept(1,left,4400,pause); assert(!pause);
+    t.accept(1,left,4800,pause); assert(pause && t.confirmed==1);
+    t.accept(1,left,5200,pause); assert(!pause);
+    t.accept(1,empty,5800,pause); assert(!pause);
+    t.accept(1,empty,6500,pause); assert(pause);
+    t.accept(1,both,7000,pause); assert(!pause);
+    t.accept(1,both,7500,pause); assert(!pause);
+    t.accept(2,empty,30000,pause); assert(!pause && !t.last);
+    t.accept(2,empty,30400,pause); assert(!pause && t.source==2);
+    t.accept(2,0x86992b,31000,pause);
+    t.accept(2,both,31400,pause);
+    assert(t.lastBox==60 && t.reading.box==-1);
+    wchar_t tip[128];
+    view.tip(tip,ARRAYSIZE(tip));
+    assert(wcsstr(tip,L"90%") && wcsstr(tip,L"100%") && wcsstr(tip,L"上次 60%"));
+    HMENU h=view.menu(nullptr,false);
+    assert(h && GetMenuState(h,gameToggle,MF_BYCOMMAND)==UINT(-1));
+    assert(GetMenuState(h,pods::togglePause,MF_BYCOMMAND)&MF_CHECKED);
+    assert(GetMenuState(h,pods::changeHeadset,MF_BYCOMMAND)==UINT(-1));
+    view.autoPause=false;
+    assert(view.menu(h,false)==h && !(GetMenuState(h,pods::togglePause,MF_BYCOMMAND)&MF_CHECKED));
+    assert(DestroyMenu(h));
+    h=view.menu(nullptr,true);
+    assert(GetMenuState(h,pods::changeHeadset,MF_BYCOMMAND)!=UINT(-1));
+    assert(DestroyMenu(h));
+    h=buildMenu(State{},0,nullptr,false,false,true);
+    assert(GetMenuState(h,pods::changeHeadset,MF_BYCOMMAND)!=UINT(-1));
+    assert(DestroyMenu(h));
+    puts("PASS: AirPods Pro 2 BLE, side swap, charging, wear debounce, stale data and device menus");
+}
+
+void validateAAP() {
+    BYTE data[11]{};
+    assert(!pods::controlFrame(powerOff,data));
+    assert(!pods::controlFrame(pods::noiseBase+5,data));
+    for (const auto& item:pods::settings) {
+        assert(!pods::controlFrame(item.base+item.low-1,data));
+        assert(!pods::controlFrame(item.base+item.high+1,data));
+        for (int value=item.low;value<=item.high;++value) {
+            assert(pods::controlFrame(item.base+value,data));
+            assert(data[6]==item.code && data[7]==value);
+            assert(data[8]==(item.field==pods::toneVolume ? 0x50 : 0));
+            int replies=0;
+            pods::parseAAP(data,sizeof(data),[&](pods::Detail field,int result,bool){
+                assert(field==item.field && result==value);
+                ++replies;
+            });
+            assert(replies==1);
+        }
+    }
+    airMenu::Display view;
+    auto receive=[&](pods::Detail field, int value, bool power) {
+        view.details.update(field,value,power,1000);
+    };
+    for(int i=1;i<=4;++i) {
+        assert(pods::controlFrame(pods::noiseBase+i,data));
+        assert(data[6]==0x0d && data[7]==i);
+        pods::parseAAP(data,sizeof(data),receive);
+        assert(view.details.mode==i);
+    }
+    assert(pods::controlFrame(pods::conversationBase+1,data) && data[6]==0x28);
+    pods::parseAAP(data,7,receive);
+    assert(!view.details.awareness);
+    pods::parseAAP(data,sizeof(data),receive);
+    assert(view.details.awareness==1);
+    const BYTE packet[]{4,0,4,0,4,0,3, 2,1,95,2,1, 4,1,91,2,1, 8,1,17,1,1};
+    pods::parseAAP(packet,sizeof(packet)-1,receive);
+    assert(view.details.precise[0]==-1);
+    pods::parseAAP(packet,sizeof(packet),receive);
+    auto v=view.details.combine(pods::decode(0x8fa92b),2000);
+    assert(v.left.level==91 && v.right.level==95 && v.box==17 && v.boxCharging);
+    assert(view.details.combine(pods::decode(0x8fa92b),130000).level()==90);
+    assert(view.details.primarySide==2 && !view.details.direct());
+    const BYTE role[]{4,0,4,0,8,0,1,0,1,0};
+    const BYTE wear[]{4,0,4,0,6,0,0,1};
+    const BYTE moving[]{4,0,4,0,6,0,4,1};
+    pods::parseAAP(role,sizeof(role),receive);
+    pods::parseAAP(wear,sizeof(wear),receive);
+    pods::parseAAP(moving,sizeof(moving),receive);
+    pods::parseAAP(packet,sizeof(packet),receive);
+    receive(pods::transport,pods::linked,false);
+    assert(view.details.direct() && view.details.wornCount()==1);
+    assert(view.details.primarySide==1 && view.values().worn()==1);
+    assert(view.values().level()==91 && view.values().right.level==95);
+    receive(pods::caseBattery,-1,false);
+    assert(view.values().box==-1 && view.details.lastBox==17);
+    receive(pods::singleANC,1,false);
+    receive(pods::personalVolume,2,false);
+    receive(pods::pressSpeed,0,false);
+    receive(pods::holdTime,1,false);
+    receive(pods::toneVolume,80,false);
+    auto menu=view.menu(nullptr,false);
+    assert(menu && (GetMenuState(menu,pods::toggleConversation,MF_BYCOMMAND)&MF_CHECKED));
+    auto more=GetSubMenu(menu,8);
+    assert(more && (GetMenuState(more,pods::toggleSingle,MF_BYCOMMAND)&MF_CHECKED));
+    assert(!(GetMenuState(more,pods::togglePersonal,MF_BYCOMMAND)&MF_CHECKED));
+    assert(GetMenuState(GetSubMenu(more,3),pods::pressBase,MF_BYCOMMAND)&MF_CHECKED);
+    assert(GetMenuState(GetSubMenu(more,4),pods::holdBase+1,MF_BYCOMMAND)&MF_CHECKED);
+    assert(GetMenuState(GetSubMenu(more,5),pods::toneBase+80,MF_BYCOMMAND)&MF_CHECKED);
+    view.applying=true;
+    assert(view.menu(menu,false)==menu && (GetMenuState(menu,pods::toggleConversation,MF_BYCOMMAND)&MF_DISABLED));
+    view.applying=false;
+    view.details.awareness=2;
+    assert(view.menu(menu,false)==menu && !(GetMenuState(menu,pods::toggleConversation,MF_BYCOMMAND)&MF_CHECKED));
+    assert(DestroyMenu(menu));
+    receive(pods::lost,0,false);
+    assert(!view.advanced() && !view.details.direct() && view.details.lastBox==-1);
+    puts("PASS: optional AAP noise modes, conversation awareness, precise battery and fallback");
+}
+
+// 用独立的本地管道模拟 WPods 服务，不连接真实服务或向耳机发送命令。
+void validateWPods() {
+    wchar_t path[100];
+    StringCchPrintfW(path,ARRAYSIZE(path),L"\\\\.\\pipe\\W820NB.Test.%lu.%llu",
+                     GetCurrentProcessId(),GetTickCount64());
+    constexpr BTH_ADDR address = 0x123456789abcULL;
+    for (int scenario : {0,1,2,3,4}) {
+        HANDLE server=CreateNamedPipeW(path,PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
+                          PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,
+                          1,4096,4096,1000,nullptr);
+        assert(server!=INVALID_HANDLE_VALUE);
+        if (!scenario) {
+            assert(pods::openPipe(path,GetCurrentProcessId()+1)==INVALID_HANDLE_VALUE);
+            assert(CloseHandle(server));
+            continue;
+        }
+        auto client=pods::openPipe(path,GetCurrentProcessId());
+        assert(client!=INVALID_HANDLE_VALUE);
+        pods::Channel channel;
+        assert(channel.attachPipe(client,address) && channel.status()==pods::connecting);
+        airMenu::Display d;
+        auto notify=[&](pods::Detail field,int v,bool power) {
+            d.details.update(field,v,power,GetTickCount64());
+        };
+        auto expect=[&](std::initializer_list<BYTE> wanted) {
+            DWORD n=0;
+            BYTE bytes[64]{};
+            assert(PeekNamedPipe(server,nullptr,0,nullptr,&n,nullptr) && n>=wanted.size());
+            assert(ReadFile(server,bytes,sizeof(bytes),&n,nullptr) && n==wanted.size());
+            assert(!memcmp(bytes,wanted.begin(),n));
+        };
+        auto deliver=[&](std::initializer_list<BYTE> frame) {
+            DWORD sent=0;
+            assert(WriteFile(server,frame.begin(),DWORD(frame.size()),&sent,nullptr) && sent==frame.size());
+            assert(WaitForSingleObject(channel.event(),1200)==WAIT_OBJECT_0);
+            return channel.receive(notify);
+        };
+        expect({'A','P',0xbc,0x9a,0x78,0x56,0x34,0x12,0,0});
+        if (scenario==1) {
+            assert(!deliver({2,170,0,0,0}) && channel.status()==pods::occupied);
+        } else if (scenario==2) {
+            assert(!deliver({2,0,0,0}));
+        } else {
+            assert(deliver({2,0,0,0,0}));
+            expect({0,0,4,0,1,0,2,0,0,0,0,0,0,0,0,0});
+            assert(deliver({3,0}) && channel.status()==pods::connecting);
+            assert(deliver({0,0,0,4,0,1,0,2,0}));
+            expect({4,0,4,0,0x4d,0,0xff,0,0,0,0,0,0,0});
+            expect({4,0,4,0,15,0,255,255,255,255});
+            assert(deliver({0,4,0,4,0,9,0,13,3,0,0,0}));
+            assert(channel.status()==pods::linked && d.advanced() && d.details.mode==3);
+            assert(deliver({0,4,0,4,0,4,0,2,4,1,82,2,1,2,1,85,5,1}));
+            assert(d.values().left.level==82 && d.values().right.level==85 && d.values().right.charging);
+            assert(!channel.change(powerOff));
+            for (BYTE value : {2,4,1,3}) {
+                assert(channel.change(pods::noiseBase+value));
+                expect({4,0,4,0,9,0,13,value,0,0,0});
+                assert(d.details.mode!=value);
+                assert(deliver({0,4,0,4,0,9,0,13,value,0,0,0}) && d.details.mode==value);
+            }
+            assert(channel.change(pods::conversationBase+1));
+            expect({4,0,4,0,9,0,0x28,1,0,0,0});
+            assert(deliver({0,4,0,4,0,9,0,0x28,1,0,0,0}) && d.details.awareness==1);
+            if (scenario==3) assert(!deliver({1,0,0,0,0}));
+        }
+        channel.close();
+        assert(!channel.event());
+        assert(CloseHandle(server));
+    }
+    puts("PASS: WPods client, verified peer, busy, handshake, media events, ANC, adaptive, battery and reconnect");
+}
+
 int main() {
     State state;
     state.battery=90; state.mode=2; state.ambient=6; state.game=0; state.eq=0;
@@ -218,6 +472,9 @@ int main() {
     validatePackets(state);
     validateReplies();
     validateProfiles(state);
+    validateAirPods();
+    validateAAP();
+    validateWPods();
     validateTrayArt();
     auto root=buildMenu(state,false);
     assert(inspectMenu(root,state)==45);
@@ -257,6 +514,10 @@ int main() {
         buildMenu(state,false,popup,true);
         buildMenu(state,false,popup);
         assert(popup && DestroyMenu(popup));
+        airMenu::Display view;
+        if (i%3) { view.details.mode=2; view.details.awareness=1; view.details.tone=80; }
+        auto podMenu=view.menu(nullptr,i%2);
+        assert(podMenu && view.menu(podMenu,i%2)==podMenu && DestroyMenu(podMenu));
         HICON test=makeIcon(i%102-1,16+i%3*4);
         assert(test && DestroyIcon(test));
     }

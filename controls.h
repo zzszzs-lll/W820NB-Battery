@@ -49,7 +49,7 @@ const wchar_t* warningText(int issue) {
 }
 
 HMENU buildMenu(const State& s, int warn, HMENU existing = nullptr,
-                bool writing = false, bool reading = false) {
+                bool writing = false, bool reading = false, bool both = false) {
     MenuRows root{existing ? existing : CreatePopupMenu()};
     if (!root.handle) return nullptr;
     bool online = s.battery >= 0;
@@ -108,9 +108,135 @@ HMENU buildMenu(const State& s, int warn, HMENU existing = nullptr,
     auto power = root.group(L"关闭耳机",ready);
     power.item(powerOff,L"确认关闭耳机");
     root.separator();
+    if (both) root.item(pods::changeHeadset,L"查看 AirPods Pro 2");
     root.item(exitProgram,L"退出程序");
     return root.handle;
 }
+
+namespace airMenu {
+using namespace pods;
+struct Display {
+    Tracker tracker;
+    Details details;
+    bool autoPause = true;
+    Status status = listening;
+    bool saveError = false;
+    bool restore = true;
+    bool applying = false;
+
+    bool advanced() const { return details.mode || details.awareness; }
+    Reading values() const { return details.combine(tracker.reading,GetTickCount64()); }
+
+    const wchar_t* headline() const {
+        if (saveError) return L"设置未保存";
+        if (applying) return L"正在应用设置…";
+        if (status == noPlayer) return L"播放器未响应";
+        if (status == notConfirmed) return L"耳机未确认更改";
+        if (details.link==occupied) return L"请退出 WPods 客户端";
+        if (details.link==retrying) return L"等待 WPods 服务";
+        if (details.link==connecting) return L"正在同步聆听模式…";
+        if (!details.hasWear() && !tracker.last) {
+            if (advanced()) return L"已连接";
+            if (status == unavailable) return L"无法接收蓝牙广播";
+            return L"等待电量广播…";
+        }
+        const auto r = values();
+        if (r.worn()==3) return L"双耳佩戴";
+        if (r.worn()==1) return L"左耳佩戴";
+        if (r.worn()==2) return L"右耳佩戴";
+        if (r.left.charging && r.right.charging) return L"双耳充电中";
+        return r.level()>=0 ? L"未佩戴" : L"已连接";
+    }
+
+    void labels(wchar_t (&left)[32], wchar_t (&right)[32], wchar_t (&box)[32]) const {
+        auto format = [](wchar_t* out, int value, bool charging) {
+            if (value<0) StringCchCopyW(out,32,L"—");
+            else StringCchPrintfW(out,32,L"%d%%%s",value,charging ? L"  充电中" : L"");
+        };
+        const auto r = values();
+        format(left,r.left.level,r.left.charging);
+        format(right,r.right.level,r.right.charging);
+        if (r.box>=0) format(box,r.box,r.boxCharging);
+        else if (details.lastBox>=0) StringCchPrintfW(box,32,L"上次 %d%%",details.lastBox);
+        else if (tracker.lastBox>=0) StringCchPrintfW(box,32,L"上次 %d%%",tracker.lastBox);
+        else StringCchCopyW(box,32,L"未上报");
+    }
+
+    void tip(wchar_t* text, size_t size) const {
+        wchar_t left[32],right[32],box[32];
+        labels(left,right,box);
+        StringCchPrintfW(text,size,L"AirPods Pro 2  ·  %s\n左耳 %s    右耳 %s\n充电盒 %s",
+                         headline(),left,right,box);
+        if (details.mode) {
+            StringCchCatW(text,size,L"    ");
+            StringCchCatW(text,size,modeNames[details.mode]);
+        }
+    }
+
+    static constexpr const wchar_t* modeNames[]{L"—",L"关闭",L"主动降噪",L"通透",L"自适应"};
+    void settingsMenu(MenuRows more) const {
+        more.item(toggleSingle,L"单耳降噪",details.single==1,details.single>0 && !applying);
+        more.item(togglePersonal,L"个性化音量",details.personal==1,details.personal>0 && !applying);
+        more.separator();
+        wchar_t title[48];
+        auto speed=more.group(L"按压速度",details.press>=0 && !applying);
+        auto duration=more.group(L"按住时长",details.hold>=0 && !applying);
+        constexpr const wchar_t* speeds[]{L"默认",L"较慢",L"最慢"};
+        constexpr const wchar_t* times[]{L"默认",L"较短",L"最短"};
+        for (int i=0;i<=2;++i) {
+            speed.item(pressBase+i,speeds[i],details.press==i);
+            duration.item(holdBase+i,times[i],details.hold==i);
+        }
+        StringCchPrintfW(title,ARRAYSIZE(title),L"提示音量\t%d%%",details.tone);
+        auto tone=more.group(details.tone>=0 ? title : L"提示音量",details.tone>=0 && !applying);
+        for (int v=100;v>=0;v-=10) {
+            StringCchPrintfW(title,ARRAYSIZE(title),L"%d%%",v);
+            tone.item(toneBase+v,title,details.tone==v);
+        }
+        more.separator();
+        more.item(toggleAirRestore,L"自动恢复上次配置",restore,!applying);
+    }
+
+    HMENU menu(HMENU existing, bool both) const {
+        MenuRows root{existing ? existing : CreatePopupMenu()};
+        if (!root.handle) return nullptr;
+        wchar_t left[32],right[32],box[32],caption[80];
+        labels(left,right,box);
+        StringCchPrintfW(caption,ARRAYSIZE(caption),L"AirPods Pro 2   ·   %s",headline());
+        root.item(0,caption,false,false);
+        root.separator();
+        auto row = [&](const wchar_t* label,const wchar_t* text) {
+            StringCchPrintfW(caption,ARRAYSIZE(caption),L"%s\t%s",label,text);
+            root.item(0,caption,false,false);
+        };
+        row(L"左耳",left);
+        row(L"右耳",right);
+        row(L"充电盒",box);
+        if (advanced()) {
+            root.separator();
+            StringCchPrintfW(caption,ARRAYSIZE(caption),L"聆听模式\t%s",modeNames[details.mode]);
+            auto mode=root.group(caption,details.mode>0 && !applying);
+            mode.item(noiseBase+2,L"主动降噪",details.mode==2);
+            mode.item(noiseBase+3,L"通透",details.mode==3);
+            mode.item(noiseBase+4,L"自适应",details.mode==4);
+            mode.item(noiseBase+1,L"关闭",details.mode==1);
+            root.item(toggleConversation,L"对话感知",details.awareness==1,details.awareness>0 && !applying);
+            settingsMenu(root.group(L"更多设置"));
+        }
+        root.separator();
+        root.item(playPause,L"播放 / 暂停");
+        root.item(previous,L"上一首");
+        root.item(next,L"下一首");
+        root.separator();
+        root.item(togglePause,L"摘下耳机时暂停",autoPause);
+        root.item(refreshNow,details.link==occupied || details.link==retrying ? L"重新连接控制服务" : L"刷新电量");
+        root.separator();
+        if (both) root.item(changeHeadset,L"查看 W820NB");
+        root.item(exitProgram,L"退出程序");
+        return root.handle;
+    }
+};
+} // namespace airMenu
 
 INT_PTR CALLBACK nameProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_INITDIALOG) {

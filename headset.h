@@ -3,7 +3,7 @@
 
 constexpr wchar_t settingsKey[] = L"Software\\W820NB-Battery";
 
-BTH_ADDR connectedHeadset() {
+BTH_ADDR connectedHeadset(pods::Device* apple = nullptr) {
     // 改名后仍可通过原来的地址识别设备。
     BTH_ADDR saved = 0;
     DWORD bytes = sizeof(saved);
@@ -19,10 +19,11 @@ BTH_ADDR connectedHeadset() {
     BTH_ADDR address = 0;
     do {
         if (!info.fConnected || !info.fAuthenticated) continue;
-        if (saved && info.Address.ullLong == saved) {
-            address = saved;
-            break;
+        if (apple && !apple->address) {
+            *apple = pods::identify(info.Address.ullLong);
+            if (apple->address) continue;
         }
+        if (saved && info.Address.ullLong == saved) address = saved;
         if (!address && wcscmp(info.szName, model) == 0) address = info.Address.ullLong;
     } while (BluetoothFindNextDevice(it, &info));
     BluetoothFindDeviceClose(it);
@@ -135,8 +136,9 @@ int oneByte(const Reply& r, int max) {
 }
 
 int readLevel() {
-    BTH_ADDR address = connectedHeadset();
-    if (!address) return offline;
+    pods::Device air;
+    BTH_ADDR address = connectedHeadset(&air);
+    if (!address) return air.address ? pods::readOnce(air) : offline;
     Link link;
     if (!link.open(address, 5000)) return failed;
     int percent = oneByte(link.read(0xd0, 4000), 100);
@@ -190,9 +192,9 @@ bool decode(State& state, BYTE op, const Reply& r) {
     return false;
 }
 
-State readSettings(Link& link, bool details, const State& last) {
+State readSettings(Link& link, bool details, const State& last, pods::Device* apple = nullptr) {
     State state;
-    state.address = connectedHeadset();
+    state.address = connectedHeadset(apple);
     if (!link.open(state.address,1200)) return state;
     if (!decode(state, 0xd0, link.read(0xd0,650))) return state;
     // 在原有的每分钟电量连接中读取偏好，记住实体按键或手机上的改动。
