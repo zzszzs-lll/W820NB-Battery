@@ -195,6 +195,47 @@ HANDLE openPipe(const wchar_t* path, DWORD expectedServer) {
     return pipe;
 }
 
+// 短消息的重叠读写。超时后等取消完成再释放栈上的缓冲区和事件。
+bool pipeMessage(HANDLE file, const BYTE* out, BYTE* in, DWORD size, DWORD timeout) {
+    OVERLAPPED io{};
+    io.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if (!io.hEvent) return false;
+    DWORD count=0;
+    BOOL ok=out ? WriteFile(file,out,size,&count,&io) : ReadFile(file,in,size,&count,&io);
+    if (!ok && GetLastError()==ERROR_IO_PENDING) {
+        if (WaitForSingleObject(io.hEvent,timeout)!=WAIT_OBJECT_0) CancelIoEx(file,&io);
+        ok=GetOverlappedResult(file,&io,&count,TRUE);
+    }
+    CloseHandle(io.hEvent);
+    return ok && count==size;
+}
+
+// WPods 0.4.5 会在客户端退出后继续发布上次的虚拟输入。只读服务保存的配对，
+// 排除其他耳机和 HD Voice，绝不直接修改服务注册表或系统默认设备。
+bool matchingMic(BTH_ADDR address, HKEY root=HKEY_LOCAL_MACHINE,
+                 const wchar_t* key=L"SOFTWARE\\WPods\\Service") {
+    BTH_ADDR saved=0;
+    DWORD bytes=sizeof(saved);
+    if (!address || RegGetValueW(root,key,L"MicAddress",RRF_RT_REG_QWORD,nullptr,&saved,&bytes)
+        !=ERROR_SUCCESS || bytes!=sizeof(saved) || saved!=address) return false;
+    DWORD hd=0;
+    bytes=sizeof(hd);
+    auto result=RegGetValueW(root,key,L"MicHd",RRF_RT_REG_DWORD,nullptr,&hd,&bytes);
+    return result==ERROR_FILE_NOT_FOUND || (result==ERROR_SUCCESS && hd==0);
+}
+
+// WPods.Mic 只允许一个客户端。先读服务的录音状态，再复核目标，任何不确定都不动。
+template<class Confirm>
+bool clearIdleMic(HANDLE pipe, Confirm confirm) {
+    BYTE state[2]{};
+    if (!pipeMessage(pipe,nullptr,state,sizeof(state),250) || state[0]!=0x12 || state[1]!=0 ||
+        !confirm()) return false;
+    DWORD pending=0;
+    if (!PeekNamedPipe(pipe,nullptr,0,nullptr,&pending,nullptr) || pending) return false;
+    constexpr BYTE clear[10]{0x10}; // MicDevice，地址 0 表示不提供虚拟麦克风。
+    return pipeMessage(pipe,clear,nullptr,sizeof(clear),250);
+}
+
 class Channel {
     enum Phase { driver, opening, handshake, ready } phase = driver;
     HANDLE file = INVALID_HANDLE_VALUE;
@@ -214,18 +255,7 @@ class Channel {
     }
     bool send(const BYTE* data, DWORD size) {
         // 管道读写相互独立，发送命令时不要丢掉立即到达的状态通知。
-        OVERLAPPED write{};
-        write.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
-        if (!write.hEvent) return false;
-        DWORD sent=0;
-        BOOL ok=WriteFile(file,data,size,&sent,&write);
-        if (!ok && GetLastError()==ERROR_IO_PENDING) {
-            if (WaitForSingleObject(write.hEvent,1000)!=WAIT_OBJECT_0)
-                CancelIoEx(file,&write);
-            ok=GetOverlappedResult(file,&write,&sent,TRUE);
-        }
-        CloseHandle(write.hEvent);
-        return ok && sent==size;
+        return pipeMessage(file,data,nullptr,size,1000);
     }
     bool beginRead() {
         io.Internal=io.InternalHigh=0;
@@ -254,6 +284,12 @@ public:
     }
     HANDLE event() const { return reading ? io.hEvent : nullptr; }
     LinkState status() const { return state; }
+    HANDLE openMicPipe() const {
+        ULONG server=0;
+        if (state!=linked || phase!=ready || !GetNamedPipeServerProcessId(file,&server))
+            return INVALID_HANDLE_VALUE;
+        return openPipe(L"\\\\.\\pipe\\WPods.Mic",server);
+    }
     bool expired() const { return deadline && GetTickCount64()>=deadline; }
     bool attachPipe(HANDLE pipe, BTH_ADDR address) {
         file=pipe;

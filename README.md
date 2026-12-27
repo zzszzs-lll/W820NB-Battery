@@ -35,9 +35,13 @@
 > WPods 会通过 WinUSB 接管整台电脑的蓝牙适配器，安装 usbip-win2 驱动并向 Windows 提供虚拟蓝牙适配器。安装期间蓝牙键鼠和耳机可能暂时断开，建议备好有线输入设备。上游曾收到蓝屏报告，v0.4.5 已针对疑似原因做了处理。安装前请查看[适配器兼容性和系统改动](https://github.com/FPNDev/wpods#before-you-install)及[版本说明](https://github.com/FPNDev/wpods/releases/tag/v0.4.5)。
 
 1. 在 [WPods 发布页](https://github.com/FPNDev/wpods/releases/tag/v0.4.5) 下载 `WPods-Setup.exe`，阅读安装条款。若同意，继续安装，取消勾选「Start WPods when I sign in」，按提示重启。
-2. 首次打开 WPods，按欢迎页提示完成设置，确认 AirPods 已连接电脑。
+2. 首次打开 WPods，按欢迎页提示完成设置，确认 AirPods 已连接电脑。使用原生麦克风时，在 WPods 中保持「禁用免提模式（Disable Hands-Free mode）」关闭。
 3. 右键 **WPods 自己的托盘图标**，选择「Quit WPods」退出客户端。点窗口右上角的 × 只会把它收进托盘。保留 `WPodsService` 运行，不要卸载 WPods。
-4. 运行 `W820NB.exe`，等几秒再右键查看「聆听模式」。以后只需要手动打开 `W820NB.exe`。
+4. 运行 `W820NB.exe`，等几秒再右键查看「聆听模式」。之后只在需要电量或控制功能时打开托盘即可。
+
+**语音输入**　通话或游戏里请选择 Windows 的「耳机 (AirPods Pro)」或系统默认输入。仅运行 WPods 后台服务时，`Headset (A2DP, AirPods Pro)` 缺少客户端提供的音频，可能只有静音。使用原生蓝牙麦克风时，耳机可能切换到通话音质。
+
+从 v1.4.1 起，托盘连上 WPods 并确认同一副 AirPods 的原生麦克风可用后，会请求服务撤下这副耳机闲置的 A2DP 虚拟麦克风。此设置在托盘退出后仍生效。若虚拟麦克风正在使用，程序会等它空闲后再试。程序不设置 Windows 默认输入输出。重新使用 WPods 客户端时，它可以再次注册虚拟麦克风。
 
 **没有「聆听模式」时**，先确认 AirPods 已连接这台电脑，再检查任务管理器中已无 `WPods.exe`、服务 `WPodsService` 正在运行。两个客户端会争用同一个控制通道。按菜单提示选择「重新连接控制服务」或「刷新电量」。如果要换回 WPods 客户端，先从本程序的托盘菜单选择「退出程序」。
 

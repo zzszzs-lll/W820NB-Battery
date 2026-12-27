@@ -127,6 +127,52 @@ void validateAirProfile(const wchar_t* key) {
     puts("PASS: AirPods per-device preferences, physical changes, disabled restore and missing reports");
 }
 
+void validateMic(const wchar_t* key) {
+    constexpr BTH_ADDR address=0x123456789abcULL;
+    auto same=[&] { return pods::matchingMic(address,HKEY_CURRENT_USER,key); };
+    assert(!same());
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER,key,L"MicAddress",REG_QWORD,&address,sizeof(address))==ERROR_SUCCESS);
+    assert(same() && !pods::matchingMic(address+1,HKEY_CURRENT_USER,key));
+    DWORD hd=1;
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER,key,L"MicHd",REG_DWORD,&hd,sizeof(hd))==ERROR_SUCCESS);
+    assert(!same());
+    assert(RegDeleteKeyValueW(HKEY_CURRENT_USER,key,L"MicHd")==ERROR_SUCCESS);
+    assert(!pods::hasNativeMic(GUID_NULL));
+    pods::Channel idle;
+    assert(idle.openMicPipe()==INVALID_HANDLE_VALUE);
+    wchar_t path[100];
+    StringCchPrintfW(path,ARRAYSIZE(path),L"\\\\.\\pipe\\W820NB.Test.Mic.%lu.%llu",
+                     GetCurrentProcessId(),GetTickCount64());
+    for (int scenario=0;scenario<7;++scenario) {
+        HANDLE server=CreateNamedPipeW(path,PIPE_ACCESS_DUPLEX|FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE|PIPE_READMODE_MESSAGE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,128,128,1000,nullptr);
+        assert(server!=INVALID_HANDLE_VALUE);
+        HANDLE client=pods::openPipe(path,GetCurrentProcessId());
+        assert(client!=INVALID_HANDLE_VALUE && pods::openPipe(path,GetCurrentProcessId())==INVALID_HANDLE_VALUE);
+        // 正常、录音中、未知消息、短消息、状态改变、配对改变、超时。
+        BYTE reply[]{0x12,0};
+        if (scenario==1) reply[1]=1;
+        if (scenario==2) reply[0]=0x20;
+        DWORD sent=0;
+        if (scenario!=6) assert(WriteFile(server,reply,scenario==3 ? 1 : 2,&sent,nullptr));
+        if (scenario==4) {
+            reply[1]=1;
+            assert(WriteFile(server,reply,2,&sent,nullptr));
+        }
+        assert(pods::clearIdleMic(client,[&]{ return scenario!=5 && same(); })==(scenario==0));
+        DWORD size=0;
+        assert(PeekNamedPipe(server,nullptr,0,nullptr,&size,nullptr));
+        assert(size==(scenario==0 ? 10u : 0u));
+        if (!scenario) {
+            BYTE command[10]{}, expected[10]{0x10};
+            assert(ReadFile(server,command,sizeof(command),&size,nullptr) && size==10);
+            assert(!memcmp(command,expected,sizeof(command)));
+        }
+        assert(CloseHandle(client) && CloseHandle(server));
+    }
+    puts("PASS: virtual mic cleanup, other pairs, HD voice, busy client, capture, changed state, malformed replies and timeout");
+}
+
 void validateProfiles(State s) {
     // 用独立的临时键跨对象读写，测试不接触用户真实配置。
     wchar_t key[96];
@@ -139,6 +185,7 @@ void validateProfiles(State s) {
                            KEY_READ|KEY_WRITE,nullptr,&temp,&created)==ERROR_SUCCESS);
     assert(created==REG_CREATED_NEW_KEY);
     RegCloseKey(temp);
+    validateMic(key);
     validateAirProfile(key);
     auto noWrite = [](int) { assert(false); return false; };
     s.address = 0x01123456789aULL;

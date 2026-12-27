@@ -104,22 +104,57 @@ struct MediaStatics : IInspectable {
 };
 } // namespace api
 
-// 摘耳暂停仅作用于以这副耳机为默认媒体输出的电脑。
-bool isOutput(const GUID& container) {
-    if (IsEqualGUID(container,GUID_NULL)) return false;
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    ComPtr<IMMDevice> device;
+bool sameHeadset(IMMDevice* device, const GUID& container) {
     ComPtr<IPropertyStore> props;
     constexpr PROPERTYKEY key{containerKey.fmtid,containerKey.pid};
     PROPVARIANT id{};
-    bool same = SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,
-                                           IID_PPV_ARGS(&enumerator))) &&
-                SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender,eMultimedia,&device)) &&
+    bool same = device && !IsEqualGUID(container,GUID_NULL) &&
                 SUCCEEDED(device->OpenPropertyStore(STGM_READ,&props)) &&
                 SUCCEEDED(props->GetValue(key,&id)) && id.vt == VT_CLSID && id.puuid &&
                 IsEqualGUID(*id.puuid,container);
     PropVariantClear(&id);
     return same;
+}
+
+// 摘耳暂停仅作用于以这副耳机为默认媒体输出的电脑。
+bool isOutput(const GUID& container) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDevice> device;
+    return SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,
+                                       IID_PPV_ARGS(&enumerator))) &&
+           SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender,eMultimedia,&device)) &&
+           sameHeadset(device.Get(),container);
+}
+
+// 按硬件容器匹配本机蓝牙录音端点，不依赖名称，不打开录音流。
+bool hasNativeMic(const GUID& container) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDeviceCollection> inputs;
+    UINT count=0;
+    if (IsEqualGUID(container,GUID_NULL) ||
+        FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator))) ||
+        FAILED(enumerator->EnumAudioEndpoints(eCapture,DEVICE_STATE_ACTIVE,&inputs)) ||
+        FAILED(inputs->GetCount(&count))) return false;
+    for (UINT i=0;i<count;++i) {
+        ComPtr<IMMDevice> input;
+        if (SUCCEEDED(inputs->Item(i,&input)) && sameHeadset(input.Get(),container)) return true;
+    }
+    return false;
+}
+
+// 只在遗留虚拟输入时临时初始化 COM。原生输入就绪前，或服务仍有录音时，稍后再试。
+bool releaseUnusedMic(const Device& device, const Channel& channel, const std::atomic_bool& closing) {
+    if (!matchingMic(device.address)) return true;
+    if (FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return false;
+    bool ready=hasNativeMic(device.container);
+    CoUninitialize();
+    if (!ready || closing) return false;
+    HANDLE mic=channel.openMicPipe();
+    if (mic==INVALID_HANDLE_VALUE) return false;
+    bool sent=clearIdleMic(mic,[&] { return !closing && matchingMic(device.address); });
+    CloseHandle(mic);
+    return sent;
 }
 
 bool currentPlayer(api::MediaSession** session) {
@@ -233,11 +268,12 @@ class Monitor final : public api::Receiver {
             live.update(field,value,power,GetTickCount64());
             PostMessageW(window,detailMessage,cookie,MAKELONG(MAKEWORD(field,power),SHORT(value)));
         };
-        ULONGLONG retryAt=0, scanAt=0, scanRetry=0;
+        ULONGLONG retryAt=0, scanAt=0, scanRetry=0, micCheckAt=0;
         LinkState reported=passive;
         auto report = [&] {
             if (reported==channel.status()) return;
             reported=channel.status();
+            micCheckAt=reported==linked ? GetTickCount64() : 0;
             notify(transport,reported,false);
         };
         auto drop = [&] {
@@ -255,6 +291,10 @@ class Monitor final : public api::Receiver {
                 scanAt=channel.event() ? GetTickCount64()+3000 : 0;
                 report();
             }
+            // 仅在托盘接管该耳机的 WPods 通道后处理残留输入。录音中或原生输入
+            // 尚未就绪时复用监听器的唤醒重试。清理完成后不再轮询，也不保留管道。
+            if (micCheckAt && channel.status()==linked && GetTickCount64()>=micCheckAt)
+                micCheckAt=releaseUnusedMic(device,channel,closing) ? 0 : GetTickCount64()+15000;
             // 精确电量和佩戴通知齐全就不启用 BLE，也不加载媒体组件。
             if (live.direct()) {
                 stopScan();
